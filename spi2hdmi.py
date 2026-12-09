@@ -10,15 +10,13 @@ spi2hdmi.py — Sipeed SPI2HDMI 模块纯 Python 驱动（基于 MaixPy API）
   - PCM 格式固定为 48kHz / 16bit / 单声道 / 低字节在前（小端）。
   - SPI 模式下每个音频包 = 命令字节 0x8E + 一段 PCM 载荷；
 
-接线（MaixCAM2 SPI2，已在本机 pinmap 确认）:
+接线（MaixCAM2 SPI2:
     模块 SCK -> B20 (SPI2_SCK)
     模块 CS  -> B21 (SPI2_CS1, 硬件片选, 低有效)
     模块 IO0 -> B18 (SPI2_MOSI)
     模块 IO1 -> B19 (复用为 GPIOB19, 软件 D/C)
     模块 5V/GND -> 5V / GND
     IO2/IO3/RST/TE 悬空（IO3 在复位释放时悬空 => SPI 模式）
-
-注意：模块只收不发（无 MISO），写数据即全部交互。
 """
 
 from maix import spi, gpio, pinmap, err, time
@@ -214,7 +212,11 @@ class SPI2HDMI:
         """
         if self.output_mode is None:
             raise RuntimeError("call set_output_mode() first")
-        cw, ch = self.canvas_size(self.output_mode, scale)
+        if not 0 <= scale <= self.SCALE_MAX[self.output_mode]:
+            raise ValueError(f"scale {scale} out of range for mode {self.output_mode}")
+        ow, oh = self.OUTPUT_RES[self.output_mode]
+        factor = self.BASE_SCALE[self.output_mode] << scale
+        cw, ch = ow // factor, oh // factor
         self._cmd_with_params(self._SCALE, bytes([scale]))
         self.scale = scale
         self.canvas_w, self.canvas_h = cw, ch
@@ -365,7 +367,7 @@ class SPI2HDMI:
         Raises:
             ValueError: 数据长度与整帧字节数不符。
         """
-        need = self.frame_bytes()
+        need = self.canvas_w * self.canvas_h * self._BPP_X8[self.pixfmt] // 8
         if len(data) != need:
             raise ValueError(f"frame size mismatch: got {len(data)}, expect {need}")
         self.set_frame_window(0, 0, self.canvas_w - 1, self.canvas_h - 1)
@@ -384,9 +386,10 @@ class SPI2HDMI:
         if (img.width(), img.height()) != (self.canvas_w, self.canvas_h):
             raise ValueError(f"image size {img.width()}x{img.height()} != canvas")
         data = img.to_bytes()
-        if len(data) != self.frame_bytes():
-            raise ValueError(f"layout mismatch: {len(data)}B, expect "
-                             f"{self.frame_bytes()}B; convert before show")
+        expect = self.canvas_w * self.canvas_h * self._BPP_X8[self.pixfmt] // 8
+        if len(data) != expect:
+            raise ValueError(f"layout mismatch: {len(data)}B, expect {expect}B; "
+                             f"convert before show")
         self.show_frame(data)
 
     def fill(self, color: int, x0=0, y0=0, x1=None, y1=None):

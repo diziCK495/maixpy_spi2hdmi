@@ -73,8 +73,10 @@ def fit_canvas(lcd, vw: int, vh: int):
     """
     best = None
     for mode in (SPI2HDMI.MODE_640x480_60, SPI2HDMI.MODE_1280x720_30):
-        for s in range(lcd.max_scale(mode) + 1):
-            cw, ch = lcd.canvas_size(mode, s)
+        ow, oh = lcd.OUTPUT_RES[mode]
+        for s in range(lcd.SCALE_MAX[mode] + 1):
+            factor = lcd.BASE_SCALE[mode] << s
+            cw, ch = ow // factor, oh // factor
             if cw >= vw and ch >= vh:
                 area = cw * ch
                 if best is None or area < best[0]:
@@ -224,7 +226,7 @@ class VideoPlayer:
 
         mode, scale, cw, ch = fit_canvas(lcd, vw, vh)
         lcd.configure(mode, scale, self.pixfmt)
-        frame_size = lcd.frame_bytes()
+        frame_size = lcd.canvas_w * lcd.canvas_h * lcd._BPP_X8[self.pixfmt] // 8
 
         # ---- 双缓冲（Ping-Pong）：两块预分配输出 buffer ----
         slots = [bytearray(frame_size), bytearray(frame_size)]
