@@ -112,6 +112,23 @@ class SPI2HDMI:
         self.canvas_w = 0
         self.canvas_h = 0
 
+    def deinit(self):
+        """
+        释放实例占用的全部硬件资源：关显示、释放 SPI 总线与 D/C 引脚。
+        """
+        try:
+            self.display_off()
+        except Exception:
+            pass
+        for name in ("_bus", "_dc"):
+            obj = getattr(self, name, None)
+            if obj is not None:
+                try:
+                    obj.deinit()
+                except Exception:
+                    pass
+            setattr(self, name, None)
+
     # ------------------------------------------------ 底层收发
     def _write(self, data: bytes):
         """
@@ -459,25 +476,3 @@ class SPI2HDMI:
             for i in range(tail_pixels):
                 b |= color << (8 - bits - i * bits)
             self.write_pixel_chunk(bytes([b]), first=first)
-
-    def deinit(self):
-        """
-        释放实例占用的全部硬件资源：关显示、释放 SPI 总线与 D/C 引脚。
-        """
-        try:
-            self.display_off()
-        except Exception:
-            pass
-        for name in ("_bus", "_dc"):
-            obj = getattr(self, name, None)
-            if obj is None:
-                continue
-            for meth in ("close", "deinit"):   # 兼容不同 MaixPy 版本的释放方法名
-                fn = getattr(obj, meth, None)
-                if fn is not None:
-                    try:
-                        fn()
-                    except Exception:
-                        pass
-                    break
-            setattr(self, name, None)
