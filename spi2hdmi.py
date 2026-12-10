@@ -1,5 +1,7 @@
 """
-spi2hdmi.py — Sipeed SPI2HDMI 模块纯 Python 驱动（基于 MaixPy API）
+SPI2HDMI driver for MaixPy v4 (MaixCAM2)
+Partly generated with AI assistance, roughly reviewed.
+See README.md for details. Review before production use.
 
 模块资料: https://wiki.sipeed.com/hardware/zh/modules/spi2hdmi/spi2hdmi.html
 指令集兼容 ILI9341（CASET/PASET/RAMWR/COLMOD/MADCTL...），
