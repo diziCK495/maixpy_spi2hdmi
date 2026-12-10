@@ -2,20 +2,30 @@
 spi2hdmi_video.py -- SPI2HDMI streaming video output layer
 ==========================================================
 
-Responsibility: read the video file + hardware decode (maix.video.Decoder) +
-color conversion + stream the output to the module, while downmixing the audio
-track to 48kHz/16bit mono PCM and playing it over HDMI via 0x8E.
+Decode a video file with maix.video.Decoder (hardware) and stream it to the
+SPI2HDMI module:
 
-Design: decoding (main thread; vdec has thread affinity) runs in parallel with
-        output (worker thread; exclusive SPI access). Video uses double buffering
-        (Ping-Pong, two preallocated buffers) to decode and output at the same time.
-        Audio shares one PCM buffer; the output thread pulls chunks on a wall-clock
-        cadence and sends them, interleaving audio pumping into the gaps between
-        whole-frame pixel chunk pushes (4096B chunk boundaries). This squeezes the
-        audio starvation window down to a single SPI transaction (<1ms) instead of
-        the ~14ms a whole frame would monopolize.
+  * video  -> color conversion -> SPI pixel chunks (CASET/PASET + RAMWR/RAMWRC)
+  * audio  -> downmix to 48kHz/16bit/mono -> SPI 0x8E PCM, paced by the
+              driver's ``audio_pace()``
 
-Dependencies (imported on demand): maix.video, numpy, threading/queue, gc.
+Pacing model (builds on SPI2HDMI.audio_pace semantics, see task 1):
+  ``audio_pace()`` keeps the *cumulative* written PCM aligned with the 48 kHz
+  playback clock.  Video pixel chunks are written in between audio refreshes:
+  after every pixel chunk we call ``refresh_audio()``, which tops the audio
+  FIFO back up to the driver's pacing lead and then lets ``audio_pace()``
+  absorb any overshoot.  Audio therefore stays continuous even while a large
+  RGB565 frame monopolizes the SPI bus.
+
+Frame rate:
+  A frame is always pushed *completely* (never half-pushed), so the picture is
+  never torn.  Frames whose PTS is more than one frame period behind are
+  skipped entirely instead.  With a large RGB565 frame this simply lowers the
+  effective frame rate; with small monochrome frames it stays at ``fps``.
+
+Threading:
+  Decoding stays on the main thread (vdec has thread affinity); SPI output +
+  audio pacing run on a worker thread that owns the SPI bus exclusively.
 """
 
 import gc
@@ -29,13 +39,8 @@ from maix import app, key, time, video
 from spi2hdmi import SPI2HDMI
 
 
-_AUDIO_CHUNK = 480          # each 0x8E audio packet = 480 samples = 10ms (per the official example)
-_AUDIO_RATE = 48000
-_LEAD_IN_MS = 150           # audio pre-fill duration before playback starts (between 100~200ms)
-
-
 class _PcmBuffer:
-    """Thread-safe PCM byte buffer: the decoder thread pushes, the output thread pops."""
+    """Thread-safe PCM byte buffer: the decoder thread pushes, the worker pops."""
 
     def __init__(self):
         self._buf = bytearray()
@@ -74,8 +79,8 @@ def fit_canvas(lcd, vw: int, vh: int):
     covers the target.
 
     Returns (output_mode, scale, canvas_w, canvas_h). If the target is larger
-    than the largest canvas, fall back to the 640x480 largest canvas (filled in
-    by the conversion layer's nearest-neighbor downscaling).
+    than the largest canvas, fall back to the 640x480 largest canvas (the
+    conversion layer downscales with nearest-neighbor).
     """
     best = None
     for mode in (SPI2HDMI.MODE_640x480_60, SPI2HDMI.MODE_1280x720_30):
@@ -92,21 +97,29 @@ def fit_canvas(lcd, vw: int, vh: int):
     return best[1], best[2], best[3], best[4]
 
 
-# RGB conversion scratch workspace (reused per (sh, sw, dh, dw) to reduce allocation
-# pressure while gc is disabled)
+# RGB conversion scratch workspace (reused per (sh, sw, dh, dw) to reduce
+# allocation pressure while gc is disabled)
 _rgb_scratch = {}
 
 
 def _convert_into(dst, yuv: bytes, sw: int, sh: int, dw: int, dh: int, fmt: int):
-    """Convert one YUV420SP frame to the target pixel format and write it directly
-    into the preallocated dst (bytearray).
+    """Convert one YUV420SP frame to the target pixel format and write it
+    directly into the preallocated dst (bytearray).
 
-    The GRAY4 path is a fast path for grayscale video. The RGB path reuses the
-    module-level preallocated workspace to avoid allocating large temporary arrays
-    every frame (while playback runs with gc disabled, only reference-counting
-    reclaims memory; reusing large numpy buffers by size significantly reduces
-    allocation pressure and jitter).
+    Supported formats: RGB565 (high byte first), RGB332, GRAY4 and MONO1
+    (1-bit monochrome, 8 pixels per byte, MSB first).  MONO1 is a threshold
+    binarization of the luma plane, suitable for black-and-white video such as
+    Bad Apple.
     """
+    if fmt == SPI2HDMI.FMT_MONO1:
+        y = np.frombuffer(yuv, np.uint8, sw * sh).reshape(sh, sw)
+        if (sw, sh) != (dw, dh):
+            y = _resize_nearest(y, dw, dh)
+        bits = np.ascontiguousarray(y >= 128, dtype=np.uint8)
+        packed = np.packbits(bits.reshape(dh, dw), axis=1)   # MSB first
+        np.frombuffer(dst, np.uint8)[:packed.size] = packed.reshape(-1)
+        return
+
     if fmt == SPI2HDMI.FMT_GRAY4:
         y = np.frombuffer(yuv, np.uint8, sw * sh).reshape(sh, sw)
         g = (y if (sw, sh) == (dw, dh) else _resize_nearest(y, dw, dh)).ravel() >> 4
@@ -114,8 +127,8 @@ def _convert_into(dst, yuv: bytes, sw: int, sh: int, dw: int, dh: int, fmt: int)
         n = g.size
         out = np.empty((n + 1) // 2, np.uint8)
         out[:] = g[0::2] << 4            # high nibble = even-indexed pixels
-        out[:n // 2] |= g[1::2]          # low nibble = odd-indexed pixels; the low nibble
-                                         # of the last odd byte is padded with 0
+        out[:n // 2] |= g[1::2]          # low nibble = odd-indexed pixels; the
+                                         # low nibble of the last byte is padded 0
         np.frombuffer(dst, np.uint8)[:out.size] = out
         return
 
@@ -146,17 +159,16 @@ def _convert_into(dst, yuv: bytes, sw: int, sh: int, dw: int, dh: int, fmt: int)
 
     ys = np.frombuffer(yuv, np.uint8, sw * sh).reshape(sh, sw)
     np.copyto(y16, ys, casting="unsafe")                    # y16 = y (int16)
-    # Note: YUV420SP layout is "luma(sw*sh) + chroma(sw*sh//2)"; chroma must be
-    # read from an offset
+    # YUV420SP layout: luma(sw*sh) + chroma(sw*sh//2); chroma is interleaved U,V
     cbs = np.frombuffer(yuv, np.uint8, sw * sh // 2,
                         offset=sw * sh).reshape(sh // 2, sw // 2, 2)
-    uh = cbs[..., 0]; vh = cbs[..., 1]                      # tested NV12: U and V are interleaved
+    uh = cbs[..., 0]; vh = cbs[..., 1]
     u16[0::2, 0::2] = uh; u16[0::2, 1::2] = uh
     u16[1::2, 0::2] = uh; u16[1::2, 1::2] = uh
     v16[0::2, 0::2] = vh; v16[0::2, 1::2] = vh
     v16[1::2, 0::2] = vh; v16[1::2, 1::2] = vh
-    np.subtract(u16, 128, out=u16)                          # u16 = u - 128
-    np.subtract(v16, 128, out=v16)                          # v16 = v - 128
+    np.subtract(u16, 128, out=u16)
+    np.subtract(v16, 128, out=v16)
 
     # r = clip(y + 1.402*(v-128))
     np.multiply(v16, 1.402, out=f1); np.add(f1, y16, out=f1)
@@ -201,48 +213,53 @@ def _convert_into(dst, yuv: bytes, sw: int, sh: int, dw: int, dh: int, fmt: int)
 
 
 class VideoPlayer:
-    """Video playback pipeline: decoder thread (main thread) + output thread (worker
-    thread), with double-buffered video and streamed audio."""
+    """Video playback pipeline: decoder thread (main thread) + output thread
+    (worker thread, exclusive SPI access), with double-buffered video and audio
+    paced by ``audio_pace()``.
 
-    def __init__(self, lcd: SPI2HDMI, path: str, pixfmt=SPI2HDMI.FMT_GRAY4,
-                 audio=True, max_frames=0):
+    Args:
+        lcd (SPI2HDMI): configured driver instance.
+        path (str): video file path.
+        pixfmt (int): pixel format, one of SPI2HDMI.FMT_*; default RGB565.
+        audio (bool): whether to play the audio track; default True.
+        fps (int): playback frame rate; frames that fall more than one period
+            behind are skipped as a whole (the picture is never torn).
+            Default 30.
+        max_frames (int): stop after this many shown frames (0 = unlimited).
+    """
+
+    def __init__(self, lcd: SPI2HDMI, path: str,
+                 pixfmt=SPI2HDMI.FMT_RGB565, audio=True, fps=30, max_frames=0):
         self.lcd = lcd
         self.path = path
         self.pixfmt = pixfmt
         self.audio = audio
+        self.fps = fps
         self.max_frames = max_frames
 
     def run(self):
-        """Run playback once; returns whether it was interrupted by the user/system
-        (False means it played to completion naturally)."""
-        gc.disable()                 # disable GC during the main playback flow to eliminate periodic GC pauses
+        """Run playback once; returns whether it was interrupted by the
+        user/system (False means it played to completion naturally)."""
+        gc.disable()                 # eliminate periodic GC pauses during playback
         try:
             return self._run_impl()
         finally:
             gc.enable()
 
     def _run_impl(self):
-        """
-        Thread division of labor (important): decoding must run on the main thread —
-        vdec's decode() has thread affinity; putting it on a worker thread blocks
-        forever near the end of the file (observed to stall at about 96%).
-        SPI output + audio run on the worker thread, which holds exclusive SPI
-        access and runs in parallel with decoding.
-        """
         lcd = self.lcd
         dec = video.Decoder(self.path)
         vw, vh = dec.width(), dec.height()
         tb = dec.timebase()
         tb_num, tb_den = tb[0], tb[1] or 1
         has_audio = dec.has_audio() and self.audio
-        try:
-            frame_ms = max(1, int(1000 / dec.fps()))     # per-frame duration, used as the drop threshold
-        except Exception:
-            frame_ms = 33
+        frame_ms = max(1, 1000 // max(1, self.fps))
 
         mode, scale, cw, ch = fit_canvas(lcd, vw, vh)
         lcd.configure(mode, scale, self.pixfmt)
-        frame_size = lcd.canvas_w * lcd.canvas_h * lcd._BPP_X8[self.pixfmt] // 8
+        bpp = lcd._BPP_X8[self.pixfmt]
+        frame_size = (cw * ch * bpp + 7) // 8
+        audio_chunk = lcd._AUDIO_BYTES_PER_MS          # 96 bytes == 1 ms of PCM
 
         # ---- Double buffering (Ping-Pong): two preallocated output buffers ----
         slots = [bytearray(frame_size), bytearray(frame_size)]
@@ -254,9 +271,9 @@ class VideoPlayer:
         stop = threading.Event()
         interrupted = [False]
         _EOF = object()
-        worker_error = []           # worker-thread exception container: lets the main thread detect worker death
+        worker_error = []           # worker-thread exception container
 
-        try:                                    # USER key exit, best effort
+        try:                        # USER key exit, best effort
             def _on_key(_k, _s):
                 stop.set()
                 interrupted[0] = True
@@ -264,88 +281,103 @@ class VideoPlayer:
         except Exception:
             kk = None
 
-        stats = {"shown": 0, "sent": 0, "dropped": 0, "underruns": 0}
+        stats = {"shown": 0, "sent_audio": 0, "dropped_frames": 0,
+                 "underruns": 0, "wall_ms": 0}
 
         def output_worker():
-            """Output thread: holds exclusive SPI access; presents frames by PTS and
-            sends audio by wall clock."""
+            """Worker thread: owns SPI. Presents frames by PTS and keeps audio
+            flowing at the 48 kHz clock via refresh_audio()/audio_pace()."""
             try:
                 t0 = time.ticks_ms()
-                sent = 0
                 shown = 0
-                dropped = 0
+                sent_audio = 0
+                dropped_frames = 0
                 underruns = 0
-                lead_in_done = False
-                lead_samples = _AUDIO_RATE * _LEAD_IN_MS // 1000
 
-                def pump(now_ms):
-                    nonlocal sent, underruns
-                    target = now_ms * _AUDIO_RATE // 1000
-                    while target - sent >= _AUDIO_CHUNK:
-                        data = pcm.pop(_AUDIO_CHUNK * 2)
+                def audio_lead_ms():
+                    """Current audio lead in ms (positive = ahead of the clock).
+                    Mirrors the arithmetic inside audio_pace(); the driver keeps
+                    these internals private so the video layer reproduces them
+                    (spi2hdmi.py must not be modified)."""
+                    t = lcd._audio_clock_t0
+                    if t is None:
+                        return None
+                    return (lcd._audio_sched_bytes // lcd._AUDIO_BYTES_PER_MS
+                            - (time.ticks_ms() - t))
+
+                def refresh_audio():
+                    """Top audio up to the driver's pacing lead, then let
+                    audio_pace() absorb any overshoot. Called between pixel
+                    chunk writes so a long frame never starves the audio FIFO."""
+                    nonlocal underruns, sent_audio
+                    while True:
+                        lead = audio_lead_ms()
+                        if lead is not None and lead >= lcd._audio_lead_ms:
+                            break
+                        data = pcm.pop(audio_chunk)
                         if data is None:
-                            data = bytes(_AUDIO_CHUNK * 2)      # underrun: pad with silence
+                            data = bytes(audio_chunk)
                             underruns += 1
-                        lcd.write_audio(data)
-                        sent += _AUDIO_CHUNK
+                        lcd.write_pcm_chunk(data)
+                        sent_audio += len(data)
+                    lcd.audio_pace()
 
                 while not stop.is_set():
                     try:
                         item = full_q.get(timeout=0.002)
                     except _queue.Empty:
                         item = None
-                    now_ms = time.ticks_ms() - t0
-                    pump(now_ms)
+
+                    if item is _EOF:
+                        break
                     if item is None:
+                        refresh_audio()
                         if app.need_exit():
                             stop.set()
                             interrupted[0] = True
                         continue
-                    if item is _EOF:
-                        break
+
                     pts_ms, slot = item
-                    if now_ms - pts_ms > frame_ms:      # behind by more than one frame: drop to stay in sync
-                        free_q.put(slot)
-                        dropped += 1
-                        continue
-                    if not lead_in_done:
-                        lead_in_done = True
-                        # Audio pre-fill: before presenting the first frame, send out
-                        # the already-decoded 100~200ms of audio to fill the board's
-                        # FIFO; if the PCM buffer is insufficient, send what's there
-                        # (no blocking wait).
-                        while sent < lead_samples:
-                            data = pcm.pop(_AUDIO_CHUNK * 2)
-                            if data is None:
-                                break
-                            lcd.write_audio(data)
-                            sent += _AUDIO_CHUNK
-                    while not stop.is_set() and not app.need_exit():
-                        now_ms = time.ticks_ms() - t0
-                        if now_ms >= pts_ms:
-                            break
-                        pump(now_ms)
-                        time.sleep_ms(1)
-                    if app.need_exit() or stop.is_set():
-                        free_q.put(slot)                # return the slot so the decoder thread won't stall
+                    now = time.ticks_ms() - t0
+                    while now < pts_ms and not stop.is_set():
+                        refresh_audio()
+                        now = time.ticks_ms() - t0
                         if app.need_exit():
+                            stop.set()
                             interrupted[0] = True
+                    if stop.is_set():
+                        free_q.put(slot)
                         break
-                    # Interleaved presentation: write the whole frame in 4096B chunks
-                    # and pump audio once after each chunk. This reduces the audio
-                    # starvation window from a whole-frame monopoly (~14ms) down to a
-                    # single SPI transaction (<1ms).
+                    if now - pts_ms > frame_ms:     # behind by more than one frame
+                        free_q.put(slot)            # skip this frame entirely
+                        dropped_frames += 1
+                        continue
+
+                    # Push the frame completely (never half-pushed); refresh the
+                    # audio between pixel chunks (the "between" hook). If the SPI
+                    # bus cannot keep up with ``fps``, whole frames are skipped
+                    # above instead of tearing a frame in half.
                     lcd.set_frame_window(0, 0, cw - 1, ch - 1)
-                    lcd.stream_pixels(bytes(slots[slot]),
-                                      between=lambda: pump(time.ticks_ms() - t0))
+                    data = slots[slot]
+                    off = 0
+                    first = True
+                    while off < len(data):
+                        end = min(off + lcd.chunk_size, len(data))
+                        lcd.write_pixel_chunk(data[off:end], first=first)
+                        first = False
+                        off = end
+                        refresh_audio()
                     shown += 1
                     free_q.put(slot)
                     if self.max_frames and shown >= self.max_frames:
                         stop.set()
                         break
-                stats.update(shown=shown, sent=sent, dropped=dropped,
-                             underruns=underruns)
-            except Exception as e:                      # worker exceptions must be contained: record the exception + set stop
+
+                wall_ms = time.ticks_ms() - t0
+                stats.update(shown=shown, sent_audio=sent_audio,
+                             dropped_frames=dropped_frames,
+                             underruns=underruns, wall_ms=wall_ms)
+            except Exception as e:                  # keep worker exceptions contained
                 worker_error.append(e)
                 stop.set()
 
@@ -353,9 +385,8 @@ class VideoPlayer:
         worker.start()
 
         def free_slot_or_die():
-            """Get a free slot. If the output thread is found dead while polling
-            times out, raise its original exception to avoid the main thread
-            blocking forever in free_q.get(). Returns None to mean normal interruption."""
+            """Get a free slot; raise the worker's original exception if the
+            worker died, so the main thread never blocks forever."""
             while True:
                 if worker_error:
                     raise RuntimeError(
@@ -369,12 +400,12 @@ class VideoPlayer:
                 except _queue.Empty:
                     continue
 
-        # ---- Main thread: decode (vdec has thread affinity; must be called on the main thread) ----
+        # ---- Main thread: decode (vdec has thread affinity) ----
         eof = False
         streak = 0
         while not stop.is_set() and not eof and not app.need_exit():
             ctx = dec.decode(block=True)
-            if ctx is None:                     # first None is warm-up; consecutive Nones are treated as EOF
+            if ctx is None:                     # first None is warm-up
                 streak += 1
                 if streak >= 2:
                     eof = True
@@ -393,26 +424,27 @@ class VideoPlayer:
                     continue
                 pts_ms = ctx.pts() * tb_num * 1000 // tb_den
                 try:
-                    slot = free_slot_or_die()   # backpressure: wait for the output thread to return a free slot
+                    slot = free_slot_or_die()
                 except RuntimeError as e:
                     print(f"[video] {e}", flush=True)
                     interrupted[0] = True
                     break
                 if slot is None:
-                    break                       # interrupted normally by stop / need_exit
+                    break
                 _convert_into(slots[slot], bytes(img.to_bytes()),
                               img.width(), img.height(), cw, ch, self.pixfmt)
                 full_q.put((pts_ms, slot))
                 continue
             eof = True
+
         if app.need_exit():
             interrupted[0] = True
-        if not stop.is_set():                   # deliver EOF only on natural completion; on interruption the thread has already exited via stop
+        if not stop.is_set():                   # deliver EOF only on natural completion
             full_q.put(_EOF)
         stop.set()
         worker.join(timeout=3)
         alive = worker.is_alive()
-        if alive:                               # join-timeout fallback: if the worker is still alive, don't touch SPI anymore
+        if alive:
             print("[video] warning: output worker still alive after join", flush=True)
 
         try:
@@ -420,15 +452,17 @@ class VideoPlayer:
                 kk.close()
         except Exception:
             pass
-        if not alive:                           # cleanup: revert to default output and clear the screen
+        if not alive:                           # cleanup: revert and clear the screen
             try:
                 lcd.configure(SPI2HDMI.MODE_640x480_60, 1, SPI2HDMI.FMT_RGB565)
                 lcd.fill(0x0000)
             except Exception:
                 pass
 
-        print(f"[video] {self.path}: {stats['shown']} frames, "
-              f"{stats['dropped']} dropped, {stats['sent']} audio samples "
-              f"({stats['sent'] / _AUDIO_RATE:.1f}s), "
+        actual_fps = stats['shown'] / max(0.001, stats['wall_ms'] / 1000.0)
+        print(f"[video] {self.path}: {stats['shown']} frames shown in "
+              f"{stats['wall_ms'] / 1000:.1f}s ({actual_fps:.1f}fps, budget {self.fps}fps), "
+              f"{stats['dropped_frames']} frames dropped, "
+              f"{stats['sent_audio'] / (SPI2HDMI.AUDIO_SAMPLE_RATE * 2):.1f}s audio, "
               f"{stats['underruns']} underruns", flush=True)
         return interrupted[0]

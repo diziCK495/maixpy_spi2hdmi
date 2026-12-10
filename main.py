@@ -61,7 +61,10 @@ def _camera_to_hdmi(s2h):
 def main():
     s2h = SPI2HDMI(freq=26_000_000)
     try:
-        VideoPlayer(s2h, VIDEO_PATH).run()
+        # Bad Apple is a black-and-white video: encode every frame as 1-bit
+        # monochrome (8 pixels per byte, MSB first) to cut the per-frame SPI
+        # traffic to 1/16 of RGB565, so 320x240@30fps plays smoothly.
+        VideoPlayer(s2h, VIDEO_PATH, pixfmt=SPI2HDMI.FMT_MONO1).run()
     finally:
         try:
             s2h.fill(0x0000)
