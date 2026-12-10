@@ -1,17 +1,21 @@
 """
-spi2hdmi_video.py —— SPI2HDMI 视频流式输出层
-=============================================
+spi2hdmi_video.py -- SPI2HDMI streaming video output layer
+==========================================================
 
-职责：读取视频文件 + 硬解（maix.video.Decoder）+ 色彩转换 + 流式输出到模块，
-      同时把音轨下混成 48kHz/16bit 单声道 PCM 经 0x8E 随 HDMI 发声。
+Responsibility: read the video file + hardware decode (maix.video.Decoder) +
+color conversion + stream the output to the module, while downmixing the audio
+track to 48kHz/16bit mono PCM and playing it over HDMI via 0x8E.
 
-设计：解码（主线程，vdec 有线程亲和性）与输出（工作线程，独占 SPI）并行；
-      视频用双缓冲（Ping-Pong，两块预分配 buffer）边解码边输出；
-      音频共享一段 PCM 缓冲，输出线程按墙钟节奏取块发送，并在整帧像素
-      分块推送的缝里（4096B 块边界）交错泵音频，把音频断供窗口压到
-      单块 SPI 事务量级（<1ms），而不是整帧独占的 ~14ms。
+Design: decoding (main thread; vdec has thread affinity) runs in parallel with
+        output (worker thread; exclusive SPI access). Video uses double buffering
+        (Ping-Pong, two preallocated buffers) to decode and output at the same time.
+        Audio shares one PCM buffer; the output thread pulls chunks on a wall-clock
+        cadence and sends them, interleaving audio pumping into the gaps between
+        whole-frame pixel chunk pushes (4096B chunk boundaries). This squeezes the
+        audio starvation window down to a single SPI transaction (<1ms) instead of
+        the ~14ms a whole frame would monopolize.
 
-依赖（按需导入）：maix.video、numpy、threading/queue、gc。
+Dependencies (imported on demand): maix.video, numpy, threading/queue, gc.
 """
 
 import gc
@@ -25,13 +29,13 @@ from maix import app, key, time, video
 from spi2hdmi import SPI2HDMI
 
 
-_AUDIO_CHUNK = 480          # 每个 0x8E 音频包 480 采样 = 10ms（参考官方例程）
+_AUDIO_CHUNK = 480          # each 0x8E audio packet = 480 samples = 10ms (per the official example)
 _AUDIO_RATE = 48000
-_LEAD_IN_MS = 150           # 开播前音频预充时长（100~200ms 之间）
+_LEAD_IN_MS = 150           # audio pre-fill duration before playback starts (between 100~200ms)
 
 
 class _PcmBuffer:
-    """线程安全的 PCM 字节缓冲：解码线程 push，输出线程 pop。"""
+    """Thread-safe PCM byte buffer: the decoder thread pushes, the output thread pops."""
 
     def __init__(self):
         self._buf = bytearray()
@@ -42,7 +46,7 @@ class _PcmBuffer:
             self._buf += data
 
     def pop(self, n: int):
-        """取 n 字节；不足返回 None。"""
+        """Take n bytes; return None if there are not enough."""
         with self._lock:
             if len(self._buf) < n:
                 return None
@@ -59,17 +63,19 @@ def _resize_nearest(arr, dw: int, dh: int):
 
 
 def _downmix_stereo(pcm: bytes) -> bytes:
-    """S16_LE 双声道交错 -> S16_LE 单声道（左右取平均）。"""
+    """S16_LE interleaved stereo -> S16_LE mono (average of left and right)."""
     a = np.frombuffer(pcm, np.int16).reshape(-1, 2)
     return (((a[:, 0].astype(np.int32) + a[:, 1].astype(np.int32)) >> 1)
             .astype(np.int16).tobytes())
 
 
 def fit_canvas(lcd, vw: int, vh: int):
-    """给目标宽高挑选画布：面积最小、且能完整覆盖目标。
+    """Pick a canvas for the target width/height: the smallest area that fully
+    covers the target.
 
-    返回 (output_mode, scale, canvas_w, canvas_h)；目标比最大画布还大时回退到
-    640×480 最大画布（由转换层的最近邻缩放降采样填进去）。
+    Returns (output_mode, scale, canvas_w, canvas_h). If the target is larger
+    than the largest canvas, fall back to the 640x480 largest canvas (filled in
+    by the conversion layer's nearest-neighbor downscaling).
     """
     best = None
     for mode in (SPI2HDMI.MODE_640x480_60, SPI2HDMI.MODE_1280x720_30):
@@ -86,16 +92,20 @@ def fit_canvas(lcd, vw: int, vh: int):
     return best[1], best[2], best[3], best[4]
 
 
-# RGB 转换临时工作区（按 (sh, sw, dh, dw) 复用，降低 gc.disable 期间的分配压力）
+# RGB conversion scratch workspace (reused per (sh, sw, dh, dw) to reduce allocation
+# pressure while gc is disabled)
 _rgb_scratch = {}
 
 
 def _convert_into(dst, yuv: bytes, sw: int, sh: int, dw: int, dh: int, fmt: int):
-    """把一帧 YUV420SP 转成目标像素格式，直接写入预分配的 dst（bytearray）。
+    """Convert one YUV420SP frame to the target pixel format and write it directly
+    into the preallocated dst (bytearray).
 
-    GRAY4 路径为黑白视频的快路径；RGB 路径复用模块级预分配工作区，避免每帧
-    重复分配大块临时数组（gc.disable 播放期间只有引用计数回收，numpy 大块
-    缓冲按尺寸复用可显著降低内存分配压力与抖动）。
+    The GRAY4 path is a fast path for grayscale video. The RGB path reuses the
+    module-level preallocated workspace to avoid allocating large temporary arrays
+    every frame (while playback runs with gc disabled, only reference-counting
+    reclaims memory; reusing large numpy buffers by size significantly reduces
+    allocation pressure and jitter).
     """
     if fmt == SPI2HDMI.FMT_GRAY4:
         y = np.frombuffer(yuv, np.uint8, sw * sh).reshape(sh, sw)
@@ -103,8 +113,9 @@ def _convert_into(dst, yuv: bytes, sw: int, sh: int, dw: int, dh: int, fmt: int)
         g = g.astype(np.uint8)
         n = g.size
         out = np.empty((n + 1) // 2, np.uint8)
-        out[:] = g[0::2] << 4            # 高半字节 = 偶数索引像素
-        out[:n // 2] |= g[1::2]          # 低半字节 = 奇数索引像素；奇数末字节低半字节补 0
+        out[:] = g[0::2] << 4            # high nibble = even-indexed pixels
+        out[:n // 2] |= g[1::2]          # low nibble = odd-indexed pixels; the low nibble
+                                         # of the last odd byte is padded with 0
         np.frombuffer(dst, np.uint8)[:out.size] = out
         return
 
@@ -135,10 +146,11 @@ def _convert_into(dst, yuv: bytes, sw: int, sh: int, dw: int, dh: int, fmt: int)
 
     ys = np.frombuffer(yuv, np.uint8, sw * sh).reshape(sh, sw)
     np.copyto(y16, ys, casting="unsafe")                    # y16 = y (int16)
-    # 注意：YUV420SP 布局为「亮度(sw*sh) + 色度(sw*sh//2)」，色度须从 offset 读
+    # Note: YUV420SP layout is "luma(sw*sh) + chroma(sw*sh//2)"; chroma must be
+    # read from an offset
     cbs = np.frombuffer(yuv, np.uint8, sw * sh // 2,
                         offset=sw * sh).reshape(sh // 2, sw // 2, 2)
-    uh = cbs[..., 0]; vh = cbs[..., 1]                      # 实测 NV12：U、V 交错
+    uh = cbs[..., 0]; vh = cbs[..., 1]                      # tested NV12: U and V are interleaved
     u16[0::2, 0::2] = uh; u16[0::2, 1::2] = uh
     u16[1::2, 0::2] = uh; u16[1::2, 1::2] = uh
     v16[0::2, 0::2] = vh; v16[0::2, 1::2] = vh
@@ -172,7 +184,7 @@ def _convert_into(dst, yuv: bytes, sw: int, sh: int, dw: int, dh: int, fmt: int)
         np.copyto(vf2, b, casting="unsafe"); np.right_shift(vf2, 6, out=vf2)
         np.bitwise_or(vf, vf2, out=vf)
         np.copyto(np.frombuffer(dst, np.uint8).reshape(dh, dw), vf, casting="unsafe")
-    else:                                                  # RGB565 高字节在前
+    else:                                                  # RGB565 high byte first
         np.copyto(vf, r, casting="unsafe")
         np.bitwise_and(vf, 0xF8, out=vf); np.left_shift(vf, 8, out=vf)
         np.copyto(vf2, g, casting="unsafe")
@@ -189,7 +201,8 @@ def _convert_into(dst, yuv: bytes, sw: int, sh: int, dw: int, dh: int, fmt: int)
 
 
 class VideoPlayer:
-    """视频播放管线：解码线程（主线程）+ 输出线程（工作线程），视频双缓冲、音频流式。"""
+    """Video playback pipeline: decoder thread (main thread) + output thread (worker
+    thread), with double-buffered video and streamed audio."""
 
     def __init__(self, lcd: SPI2HDMI, path: str, pixfmt=SPI2HDMI.FMT_GRAY4,
                  audio=True, max_frames=0):
@@ -200,8 +213,9 @@ class VideoPlayer:
         self.max_frames = max_frames
 
     def run(self):
-        """运行一次播放；返回是否被用户/系统中断（False 表示自然播完）。"""
-        gc.disable()                 # 播放主流程禁用 GC，消除周期性 GC 停顿
+        """Run playback once; returns whether it was interrupted by the user/system
+        (False means it played to completion naturally)."""
+        gc.disable()                 # disable GC during the main playback flow to eliminate periodic GC pauses
         try:
             return self._run_impl()
         finally:
@@ -209,9 +223,11 @@ class VideoPlayer:
 
     def _run_impl(self):
         """
-        线程分工（重要）：解码必须放在主线程——vdec 的 decode() 有线程亲和性，
-        放到工作线程会在接近文件末尾时永久阻塞（实测卡在约 96% 处）。
-        SPI 输出 + 音频放到工作线程，独占 SPI，与解码并行。
+        Thread division of labor (important): decoding must run on the main thread —
+        vdec's decode() has thread affinity; putting it on a worker thread blocks
+        forever near the end of the file (observed to stall at about 96%).
+        SPI output + audio run on the worker thread, which holds exclusive SPI
+        access and runs in parallel with decoding.
         """
         lcd = self.lcd
         dec = video.Decoder(self.path)
@@ -220,7 +236,7 @@ class VideoPlayer:
         tb_num, tb_den = tb[0], tb[1] or 1
         has_audio = dec.has_audio() and self.audio
         try:
-            frame_ms = max(1, int(1000 / dec.fps()))     # 单帧时长，丢帧阈值
+            frame_ms = max(1, int(1000 / dec.fps()))     # per-frame duration, used as the drop threshold
         except Exception:
             frame_ms = 33
 
@@ -228,7 +244,7 @@ class VideoPlayer:
         lcd.configure(mode, scale, self.pixfmt)
         frame_size = lcd.canvas_w * lcd.canvas_h * lcd._BPP_X8[self.pixfmt] // 8
 
-        # ---- 双缓冲（Ping-Pong）：两块预分配输出 buffer ----
+        # ---- Double buffering (Ping-Pong): two preallocated output buffers ----
         slots = [bytearray(frame_size), bytearray(frame_size)]
         free_q = _queue.Queue(2)
         full_q = _queue.Queue(2)
@@ -238,9 +254,9 @@ class VideoPlayer:
         stop = threading.Event()
         interrupted = [False]
         _EOF = object()
-        worker_error = []           # 输出线程异常容器：主线程据此感知 worker 死亡
+        worker_error = []           # worker-thread exception container: lets the main thread detect worker death
 
-        try:                                    # USER 键退出，尽力而为
+        try:                                    # USER key exit, best effort
             def _on_key(_k, _s):
                 stop.set()
                 interrupted[0] = True
@@ -251,7 +267,8 @@ class VideoPlayer:
         stats = {"shown": 0, "sent": 0, "dropped": 0, "underruns": 0}
 
         def output_worker():
-            """输出线程：独占 SPI，按 PTS 上屏、按墙钟发音频。"""
+            """Output thread: holds exclusive SPI access; presents frames by PTS and
+            sends audio by wall clock."""
             try:
                 t0 = time.ticks_ms()
                 sent = 0
@@ -267,7 +284,7 @@ class VideoPlayer:
                     while target - sent >= _AUDIO_CHUNK:
                         data = pcm.pop(_AUDIO_CHUNK * 2)
                         if data is None:
-                            data = bytes(_AUDIO_CHUNK * 2)      # 欠载补静音
+                            data = bytes(_AUDIO_CHUNK * 2)      # underrun: pad with silence
                             underruns += 1
                         lcd.write_audio(data)
                         sent += _AUDIO_CHUNK
@@ -287,14 +304,16 @@ class VideoPlayer:
                     if item is _EOF:
                         break
                     pts_ms, slot = item
-                    if now_ms - pts_ms > frame_ms:      # 落后超一帧：丢帧保同步
+                    if now_ms - pts_ms > frame_ms:      # behind by more than one frame: drop to stay in sync
                         free_q.put(slot)
                         dropped += 1
                         continue
                     if not lead_in_done:
                         lead_in_done = True
-                        # 音频预充：上第一帧前，把已解码的 100~200ms 音频先发出填
-                        # 满小板 FIFO；PCM 缓冲不足则发完为止（不阻塞等待）。
+                        # Audio pre-fill: before presenting the first frame, send out
+                        # the already-decoded 100~200ms of audio to fill the board's
+                        # FIFO; if the PCM buffer is insufficient, send what's there
+                        # (no blocking wait).
                         while sent < lead_samples:
                             data = pcm.pop(_AUDIO_CHUNK * 2)
                             if data is None:
@@ -308,12 +327,14 @@ class VideoPlayer:
                         pump(now_ms)
                         time.sleep_ms(1)
                     if app.need_exit() or stop.is_set():
-                        free_q.put(slot)                # 归还槽，避免解码线程卡住
+                        free_q.put(slot)                # return the slot so the decoder thread won't stall
                         if app.need_exit():
                             interrupted[0] = True
                         break
-                    # 交错式上屏：整帧按 4096B 分块写，每写完一块泵一次音频。
-                    # 音频断供窗口从整帧独占(~14ms)降到单块 SPI 事务量级(<1ms)。
+                    # Interleaved presentation: write the whole frame in 4096B chunks
+                    # and pump audio once after each chunk. This reduces the audio
+                    # starvation window from a whole-frame monopoly (~14ms) down to a
+                    # single SPI transaction (<1ms).
                     lcd.set_frame_window(0, 0, cw - 1, ch - 1)
                     lcd.stream_pixels(bytes(slots[slot]),
                                       between=lambda: pump(time.ticks_ms() - t0))
@@ -324,7 +345,7 @@ class VideoPlayer:
                         break
                 stats.update(shown=shown, sent=sent, dropped=dropped,
                              underruns=underruns)
-            except Exception as e:                      # worker 异常必须收敛：记异常 + 置 stop
+            except Exception as e:                      # worker exceptions must be contained: record the exception + set stop
                 worker_error.append(e)
                 stop.set()
 
@@ -332,8 +353,9 @@ class VideoPlayer:
         worker.start()
 
         def free_slot_or_die():
-            """取空闲槽；轮询超时期间若发现输出线程已死亡，抛出其原始异常，
-            避免主线程永久阻塞在 free_q.get()。返回 None 表示被正常中断。"""
+            """Get a free slot. If the output thread is found dead while polling
+            times out, raise its original exception to avoid the main thread
+            blocking forever in free_q.get(). Returns None to mean normal interruption."""
             while True:
                 if worker_error:
                     raise RuntimeError(
@@ -347,12 +369,12 @@ class VideoPlayer:
                 except _queue.Empty:
                     continue
 
-        # ---- 主线程：解码（vdec 线程亲和，须在主线程调用）----
+        # ---- Main thread: decode (vdec has thread affinity; must be called on the main thread) ----
         eof = False
         streak = 0
         while not stop.is_set() and not eof and not app.need_exit():
             ctx = dec.decode(block=True)
-            if ctx is None:                     # 首个 None 为预热，连续视为 EOF
+            if ctx is None:                     # first None is warm-up; consecutive Nones are treated as EOF
                 streak += 1
                 if streak >= 2:
                     eof = True
@@ -371,13 +393,13 @@ class VideoPlayer:
                     continue
                 pts_ms = ctx.pts() * tb_num * 1000 // tb_den
                 try:
-                    slot = free_slot_or_die()   # 背压：等输出线程归还空闲槽
+                    slot = free_slot_or_die()   # backpressure: wait for the output thread to return a free slot
                 except RuntimeError as e:
                     print(f"[video] {e}", flush=True)
                     interrupted[0] = True
                     break
                 if slot is None:
-                    break                       # 被 stop / need_exit 正常打断
+                    break                       # interrupted normally by stop / need_exit
                 _convert_into(slots[slot], bytes(img.to_bytes()),
                               img.width(), img.height(), cw, ch, self.pixfmt)
                 full_q.put((pts_ms, slot))
@@ -385,12 +407,12 @@ class VideoPlayer:
             eof = True
         if app.need_exit():
             interrupted[0] = True
-        if not stop.is_set():                   # 自然播完才投递 EOF；中断时线程已随 stop 退出
+        if not stop.is_set():                   # deliver EOF only on natural completion; on interruption the thread has already exited via stop
             full_q.put(_EOF)
         stop.set()
         worker.join(timeout=3)
         alive = worker.is_alive()
-        if alive:                               # join 超时兜底：worker 仍活则不再操作 SPI
+        if alive:                               # join-timeout fallback: if the worker is still alive, don't touch SPI anymore
             print("[video] warning: output worker still alive after join", flush=True)
 
         try:
@@ -398,7 +420,7 @@ class VideoPlayer:
                 kk.close()
         except Exception:
             pass
-        if not alive:                           # 收尾：退回默认输出并清屏
+        if not alive:                           # cleanup: revert to default output and clear the screen
             try:
                 lcd.configure(SPI2HDMI.MODE_640x480_60, 1, SPI2HDMI.FMT_RGB565)
                 lcd.fill(0x0000)

@@ -1,4 +1,5 @@
-"""SPI2HDMI 演示：先播放视频，结束后切换到摄像头直推 HDMI 屏（USER 键退出）。"""
+"""SPI2HDMI demo: play a video first, then switch to pushing the camera feed
+directly to the HDMI screen (exit with the USER key)."""
 
 import numpy as np
 from maix import app, camera, image, key
@@ -8,14 +9,15 @@ try:
     from spi2hdmi_video import VideoPlayer
 except ImportError as e:
     raise ImportError(
-        "请把 spi2hdmi.py 与 spi2hdmi_video.py 一并同步到设备，不要只运行 main.py"
+        "Please sync spi2hdmi.py and spi2hdmi_video.py to the device as well; "
+        "don't run only main.py"
     ) from e
 
 VIDEO_PATH = "/root/badapple_320.mp4"
 
 
 def _exit_key():
-    """注册 USER 键回调；返回 (句柄, 按下标志)。"""
+    """Register a USER key callback; returns (handle, pressed flag)."""
     pressed = [False]
 
     def _cb(_k, _s):
@@ -28,7 +30,8 @@ def _exit_key():
 
 
 def _camera_to_hdmi(s2h):
-    """摄像头画面直推 HDMI，USER 键退出；相机不支持 RGB565 时降级为 RGB888 转换。"""
+    """Push the camera feed directly to HDMI and exit on the USER key; fall back
+    to RGB888 conversion when the camera does not support RGB565."""
     k, pressed = _exit_key()
     try:
         try:
@@ -38,7 +41,7 @@ def _camera_to_hdmi(s2h):
             cam = camera.Camera(320, 240)
             convert = True
 
-        buf = np.empty(320 * 240 * 2, np.uint8)   # RGB565 输出缓冲
+        buf = np.empty(320 * 240 * 2, np.uint8)   # RGB565 output buffer
         while not app.need_exit() and not pressed[0]:
             if not convert:
                 s2h.show_image(cam.read())

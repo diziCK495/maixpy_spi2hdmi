@@ -3,43 +3,43 @@ SPI2HDMI driver for MaixPy v4 (MaixCAM2)
 Partly generated with AI assistance, roughly reviewed.
 See README.md for details. Review before production use.
 
-模块资料: https://wiki.sipeed.com/hardware/zh/modules/spi2hdmi/spi2hdmi.html
-指令集兼容 ILI9341（CASET/PASET/RAMWR/COLMOD/MADCTL...），
-另有扩展指令：0x88 放大倍数、0x8B 输出模式、0x89 灰度基色、0x8A 调色板、
-0x8E HDMI 音频。
+Module datasheet: https://wiki.sipeed.com/hardware/zh/modules/spi2hdmi/spi2hdmi.html
+The instruction set is compatible with ILI9341 (CASET/PASET/RAMWR/COLMOD/MADCTL...),
+plus these extended instructions: 0x88 scale factor, 0x8B output mode, 0x89 grayscale
+base color, 0x8A palette, and 0x8E HDMI audio.
 
-音频接口（0x8E）：
-  - PCM 格式固定为 48kHz / 16bit / 单声道 / 低字节在前（小端）。
-  - SPI 模式下每个音频包 = 命令字节 0x8E + 一段 PCM 载荷；
+Audio interface (0x8E):
+  - PCM format is fixed at 48kHz / 16bit / mono / low byte first (little-endian).
+  - In SPI mode each audio packet = command byte 0x8E + one chunk of PCM payload.
 
-接线（MaixCAM2 SPI2:
-    模块 SCK -> B20 (SPI2_SCK)
-    模块 CS  -> B21 (SPI2_CS1, 硬件片选, 低有效)
-    模块 IO0 -> B18 (SPI2_MOSI)
-    模块 IO1 -> B19 (复用为 GPIOB19, 软件 D/C)
-    模块 5V/GND -> 5V / GND
-    IO2/IO3/RST/TE 悬空（IO3 在复位释放时悬空 => SPI 模式）
+Wiring (MaixCAM2 SPI2):
+    Module SCK -> B20 (SPI2_SCK)
+    Module CS  -> B21 (SPI2_CS1, hardware chip select, active low)
+    Module IO0 -> B18 (SPI2_MOSI)
+    Module IO1 -> B19 (reused as GPIOB19, software D/C)
+    Module 5V/GND -> 5V / GND
+    IO2/IO3/RST/TE floating (IO3 floating at reset release => SPI mode)
 """
 
 from maix import spi, gpio, pinmap, err, time
 
 
 class SPI2HDMI:
-    """SPI2HDMI 模块驱动对象。只依赖 maix.spi / maix.gpio / maix.pinmap。"""
+    """SPI2HDMI module driver object. Depends only on maix.spi / maix.gpio / maix.pinmap."""
 
-    # ---- 输出模式（0x8B 指令参数）----
+    # ---- Output mode (0x8B command parameter) ----
     MODE_640x480_60 = 0
     MODE_1280x720_30 = 1
 
-    # ---- 色深（0x3A 指令参数）----
-    FMT_RGB565 = 0x55   # 2 字节/像素, 高字节在前
-    FMT_RGB332 = 0x32   # 1 字节/像素
-    FMT_PAL16 = 0x24    # 半字节/像素, 16 色调色板
-    FMT_GRAY4 = 0x14    # 半字节/像素, 4 位灰度
-    FMT_GRAY2 = 0x12    # 1/4 字节/像素, 2 位灰度
-    FMT_MONO1 = 0x11    # 1/8 字节/像素, 黑白
+    # ---- Color depth (0x3A command parameter) ----
+    FMT_RGB565 = 0x55   # 2 bytes/pixel, high byte first
+    FMT_RGB332 = 0x32   # 1 byte/pixel
+    FMT_PAL16 = 0x24    # half byte/pixel, 16-color palette
+    FMT_GRAY4 = 0x14    # half byte/pixel, 4-bit grayscale
+    FMT_GRAY2 = 0x12    # 1/4 byte/pixel, 2-bit grayscale
+    FMT_MONO1 = 0x11    # 1/8 byte/pixel, monochrome
 
-    # ---- ILI9341 兼容指令 ----
+    # ---- ILI9341 compatible instructions ----
     _SWRESET = 0x01
     _CASET = 0x2A
     _PASET = 0x2B
@@ -51,46 +51,46 @@ class SPI2HDMI:
     _INVON = 0x21
     _DISPOFF = 0x28
     _DISPON = 0x29
-    # ---- 扩展指令 ----
+    # ---- Extended instructions ----
     _SCALE = 0x88
     _OUTMODE = 0x8B
     _AUDIO = 0x8E
 
-    # 模块音频规格
+    # Module audio specification
     AUDIO_SAMPLE_RATE = 48000
     AUDIO_BYTES_PER_SAMPLE = 2     # 16bit
-    AUDIO_CHANNELS = 1             # 单声道
+    AUDIO_CHANNELS = 1             # mono
 
     OUTPUT_RES = {MODE_640x480_60: (640, 480), MODE_1280x720_30: (1280, 720)}
     SCALE_MAX = {MODE_640x480_60: 4, MODE_1280x720_30: 3}
     BASE_SCALE = {MODE_640x480_60: 1, MODE_1280x720_30: 2}
 
-    # 每种色深每像素字节数
+    # Bits per pixel for each color format
     _BPP_X8 = {FMT_RGB565: 16, FMT_RGB332: 8, FMT_PAL16: 4,
                FMT_GRAY4: 4, FMT_GRAY2: 2, FMT_MONO1: 1}
 
     def __init__(self, spi_id=2, sck_pin="B20", mosi_pin="B18", cs_pin="B21",
                  dc_pin="B19", freq=6_500_000, chunk_size=4096):
         """
-        初始化 SPI2HDMI 驱动，配置引脚复用并打开 SPI 总线。
+        Initialize the SPI2HDMI driver: configure pin muxing and open the SPI bus.
 
         Args:
-            spi_id (int): SPI 总线号。
-            sck_pin (str): SPI 时钟引脚名。
-            mosi_pin (str): SPI 数据输出引脚名。
-            cs_pin (str): SPI 片选引脚。
-            dc_pin (str): D/C引脚名。
-            freq (int): SPI 时钟频率（Hz）。
-            chunk_size (int): 单帧数据分块大小（字节）。
+            spi_id (int): SPI bus number.
+            sck_pin (str): SPI clock pin name.
+            mosi_pin (str): SPI data output pin name.
+            cs_pin (str): SPI chip-select pin.
+            dc_pin (str): D/C pin name.
+            freq (int): SPI clock frequency (Hz).
+            chunk_size (int): Chunk size for per-frame data writes (bytes).
 
         Raises:
-            Exception: 引脚复用配置失败时由 ``err.check_raise`` 抛出。
+            Exception: Raised by ``err.check_raise`` when pin-mux configuration fails.
         """
         self.spi_id = spi_id
         self.freq = freq
         self.chunk_size = chunk_size
 
-        # 引脚复用：三根 SPI 信号 + D/C 用普通 GPIO
+        # Pin mux: three SPI signals + D/C as a normal GPIO
         err.check_raise(pinmap.set_pin_function(sck_pin, f"SPI{spi_id}_SCK"),
                         f"set {sck_pin} SPI{spi_id}_SCK failed")
         err.check_raise(pinmap.set_pin_function(mosi_pin, f"SPI{spi_id}_MOSI"),
@@ -103,7 +103,7 @@ class SPI2HDMI:
         self._dc = gpio.GPIO(dc_pin, gpio.Mode.OUT)
         self._dc.value(1)
 
-        # 模块要求 SPI 模式 0、高位在前（MaixPy SPI 默认即 MSB first、8bit）
+        # The module requires SPI mode 0, MSB first (MaixPy SPI defaults to MSB first, 8-bit)
         self._bus = spi.SPI(spi_id, spi.Mode.MASTER, freq,
                             polarity=0, phase=0, bits=8,
                             hw_cs=-1, cs_active_low=True)
@@ -116,7 +116,8 @@ class SPI2HDMI:
 
     def deinit(self):
         """
-        释放实例占用的全部硬件资源：关显示、释放 SPI 总线与 D/C 引脚。
+        Release all hardware resources held by the instance: turn off the display,
+        release the SPI bus and the D/C pin.
         """
         try:
             self.display_off()
@@ -131,16 +132,16 @@ class SPI2HDMI:
                     pass
             setattr(self, name, None)
 
-    # ------------------------------------------------ 底层收发
+    # ------------------------------------------------ Low-level send/receive
     def _write(self, data: bytes):
         """
-        底层 SPI 写，要求全部字节写入成功。
+        Low-level SPI write; requires all bytes to be written successfully.
 
         Args:
-            data (bytes): 待写入的字节数据。
+            data (bytes): Byte data to write.
 
         Raises:
-            OSError: 实际写入字节数与数据长度不符。
+            OSError: The actual number of bytes written differs from the data length.
         """
         n = self._bus.write(data)
         if n != len(data):
@@ -148,52 +149,52 @@ class SPI2HDMI:
 
     def _cmd(self, cmd: int):
         """
-        发送单字节命令。
+        Send a single-byte command.
 
         Args:
-            cmd (int): 命令字节（0x00-0xFF）。
+            cmd (int): Command byte (0x00-0xFF).
         """
         self._dc.value(0)
         self._write(bytes([cmd]))
 
     def _data(self, data: bytes):
         """
-        发送数据。
+        Send data.
 
         Args:
-            data (bytes): 待发送的数据。
+            data (bytes): Data to send.
         """
         self._dc.value(1)
         self._write(data)
 
     def _cmd_with_params(self, cmd: int, params: bytes):
         """
-        发送带有参数的命令。
+        Send a command with parameters.
 
         Args:
-            cmd (int): 命令字节。
-            params (bytes): 命令参数，可为空。
+            cmd (int): Command byte.
+            params (bytes): Command parameters; may be empty.
         """
         self._cmd(cmd)
         if params:
             self._data(params)
 
-    # ------------------------------------------------ 控制指令
+    # ------------------------------------------------ Control commands
     def reset(self):
-        """软件复位"""
+        """Software reset."""
         self._cmd(self._SWRESET)
         time.sleep_ms(150)
 
     def set_format(self, fmt: int):
         """
-        设置像素格式。
+        Set the pixel format.
 
         Args:
-            fmt (int): 像素格式，取 ``FMT_RGB565`` / ``FMT_RGB332`` / ``FMT_PAL16`` /
-                ``FMT_GRAY4`` / ``FMT_GRAY2`` / ``FMT_MONO1`` 之一。
+            fmt (int): Pixel format, one of ``FMT_RGB565`` / ``FMT_RGB332`` /
+                ``FMT_PAL16`` / ``FMT_GRAY4`` / ``FMT_GRAY2`` / ``FMT_MONO1``.
 
         Raises:
-            ValueError: 不支持的像素格式。
+            ValueError: Unsupported pixel format.
         """
         if fmt not in self._BPP_X8:
             raise ValueError(f"unsupported pixel format 0x{fmt:02x}")
@@ -202,32 +203,33 @@ class SPI2HDMI:
 
     def set_output_mode(self, mode: int):
         """
-        设置 HDMI 输出模式。
+        Set the HDMI output mode.
 
         Args:
-            mode (int): 输出模式，``MODE_640x480_60`` = 640x480@60Hz，
-                ``MODE_1280x720_30`` = 1280x720@30Hz。
+            mode (int): Output mode; ``MODE_640x480_60`` = 640x480@60Hz,
+                ``MODE_1280x720_30`` = 1280x720@30Hz.
 
         Raises:
-            ValueError: 不支持的输出模式。
+            ValueError: Unsupported output mode.
         """
         if mode not in self.OUTPUT_RES:
             raise ValueError(f"unsupported output mode {mode}")
         self._cmd_with_params(self._OUTMODE, bytes([mode]))
         self.output_mode = mode
-        time.sleep_ms(500)   # 等待显示器重新锁定
+        time.sleep_ms(500)   # wait for the display to re-lock
 
     def set_scale(self, scale: int):
         """
-        设置放大倍数，并更新画布尺寸。
-        画布 = 输出分辨率 >> scale（720p 模式实际倍数为 2^(scale+1)）。
+        Set the scale factor and update the canvas size.
+        Canvas = output resolution >> scale (in 720p mode the actual factor is
+        2^(scale+1)).
 
         Args:
-            scale (int): 放大参数，范围 0 到该输出模式的最大值。
+            scale (int): Scale parameter, from 0 up to the maximum for the output mode.
 
         Raises:
-            RuntimeError: 尚未调用 ``set_output_mode()``。
-            ValueError: 放大参数超出当前输出模式允许范围。
+            RuntimeError: ``set_output_mode()`` has not been called yet.
+            ValueError: The scale parameter exceeds the allowed range of the current output mode.
         """
         if self.output_mode is None:
             raise RuntimeError("call set_output_mode() first")
@@ -242,15 +244,15 @@ class SPI2HDMI:
 
     def configure(self, output_mode=MODE_640x480_60, scale=0, pixfmt=FMT_RGB565):
         """
-        配置：复位 + 输出模式 + 放大倍数 + 色深 + 开显示。
+        Configure: reset + output mode + scale factor + color depth + display on.
 
         Args:
-            output_mode (int): 输出模式，见 ``set_output_mode()``。
-            scale (int): 放大参数，见 ``set_scale()``。
-            pixfmt (int): 像素格式，见 ``set_format()``。
+            output_mode (int): Output mode; see ``set_output_mode()``.
+            scale (int): Scale parameter; see ``set_scale()``.
+            pixfmt (int): Pixel format; see ``set_format()``.
 
         Returns:
-            tuple: (canvas_w, canvas_h) 画布宽高（像素）。
+            tuple: (canvas_w, canvas_h) canvas width and height (pixels).
         """
         self.reset()
         self.set_output_mode(output_mode)
@@ -270,13 +272,13 @@ class SPI2HDMI:
 
     def write_pcm_chunk(self, pcm16le: bytes):
         """
-        写入单块音频：命令 0x8E + 一块 PCM 载荷。
+        Write one chunk of audio: command 0x8E + one chunk of PCM payload.
 
         Args:
-            pcm16le (bytes): 16bit 小端 PCM 数据，长度不超过 chunk_size。
+            pcm16le (bytes): 16-bit little-endian PCM data, no longer than chunk_size.
 
         Raises:
-            ValueError: 音频块超过 SPI 单事务长度限制。
+            ValueError: The audio chunk exceeds the SPI single-transaction length limit.
         """
         if not pcm16le:
             return
@@ -286,28 +288,28 @@ class SPI2HDMI:
 
     def write_pixel_chunk(self, data, first: bool = False):
         """
-        写入单块像素数据。
+        Write one chunk of pixel data.
 
         Args:
-            data (bytes-like): 像素数据块，长度不超过 chunk_size。
-            first (bool): True 表示新窗口的首块（用 RAMWR 0x2C），
-                False 表示续写（用 RAMWRC 0x3C）。
+            data (bytes-like): Pixel data chunk, no longer than chunk_size.
+            first (bool): True for the first chunk of a new window (uses RAMWR 0x2C),
+                False for a continuation write (uses RAMWRC 0x3C).
 
         Raises:
-            ValueError: 数据块超过 chunk_size。
+            ValueError: The data chunk exceeds chunk_size.
         """
         if len(data) > self.chunk_size:
             raise ValueError(f"pixel chunk {len(data)}B exceeds {self.chunk_size}B limit")
         self._cmd(self._RAMWR if first else self._RAMWRC)
         self._data(bytes(data))
-    # ------------------------------------------------ HDMI 音频
+    # ------------------------------------------------ HDMI audio
     def stream_audio(self, data, between=None):
         """
-        经 HDMI 输出音频流，按 chunk_size 逐块写入。
+        Output an audio stream over HDMI, writing it chunk-by-chunk according to chunk_size.
 
         Args:
-            data (bytes-like): 16bit 小端单声道 PCM 数据（48kHz）。
-            between (callable, optional): 写块间回调。
+            data (bytes-like): 16-bit little-endian mono PCM data (48kHz).
+            between (callable, optional): Callback invoked between chunk writes.
         """
         total = len(data)
         off = 0
@@ -320,28 +322,33 @@ class SPI2HDMI:
 
     def write_audio(self, pcm16le: bytes):
         """
-        经 HDMI 输出音频，自动按 chunk_size 分块发送。
+        Output audio over HDMI, automatically splitting it into chunk_size blocks.
 
         Args:
-            pcm16le (bytes): 16bit 小端单声道 PCM 数据（48kHz）。
+            pcm16le (bytes): 16-bit little-endian mono PCM data (48kHz).
         """
         self.stream_audio(pcm16le)
 
-    # ------------------------------------------------ 像素写入
+    # ------------------------------------------------ Pixel writing
     def set_frame_window(self, x0: int, y0: int, x1: int, y1: int):
         """
-        设置写入窗口（含边界）
+        Set the write window (inclusive bounds).
 
         Args:
-        x0 (int): 窗口左上角的 X 坐标（列起始地址），含边界。
-        y0 (int): 窗口左上角的 Y 坐标（行起始地址），含边界。
-        x1 (int): 窗口右下角的 X 坐标（列结束地址），含边界。
-                  必须满足 ``x1 >= x0``，且不超过屏幕宽度 - 1。
-        y1 (int): 窗口右下角的 Y 坐标（行结束地址），含边界。
-                  必须满足 ``y1 >= y0``，且不超过屏幕高度 - 1。
+            x0 (int): X coordinate of the window's top-left corner (column start
+                address), inclusive.
+            y0 (int): Y coordinate of the window's top-left corner (row start
+                address), inclusive.
+            x1 (int): X coordinate of the window's bottom-right corner (column end
+                address), inclusive. Must satisfy ``x1 >= x0`` and not exceed
+                screen width - 1.
+            y1 (int): Y coordinate of the window's bottom-right corner (row end
+                address), inclusive. Must satisfy ``y1 >= y0`` and not exceed
+                screen height - 1.
 
         Raises:
-        无显式异常；若坐标超出屏幕范围，显示控制器行为未定义
+            No explicit exception; if the coordinates exceed the screen range,
+            the display controller's behavior is undefined.
         """
         self._cmd_with_params(self._CASET, bytes([x0 >> 8, x0 & 0xFF,
                                                   x1 >> 8, x1 & 0xFF]))
@@ -350,11 +357,11 @@ class SPI2HDMI:
 
     def stream_pixels(self, data, between=None):
         """
-        向当前窗口写像素字节流，按 chunk_size 逐块写入。
+        Write a pixel byte stream to the current window, chunk-by-chunk according to chunk_size.
 
         Args:
-            data (bytes-like): 像素数据。
-            between (callable, optional): 写块间回调。
+            data (bytes-like): Pixel data.
+            between (callable, optional): Callback invoked between chunk writes.
         """
         total = len(data)
         off = 0
@@ -369,22 +376,22 @@ class SPI2HDMI:
 
     def write_pixels(self, data):
         """
-        向当前窗口写像素字节流。
+        Write a pixel byte stream to the current window.
 
         Args:
-            data (bytes-like): 像素数据。
+            data (bytes-like): Pixel data.
         """
         self.stream_pixels(data)
 
     def show_frame(self, data):
         """
-        整帧刷新：窗口设为整个画布并写入整帧数据。
+        Full-frame refresh: set the window to the entire canvas and write a whole frame of data.
 
         Args:
-            data (bytes-like): 整帧像素数据。
+            data (bytes-like): Full-frame pixel data.
 
         Raises:
-            ValueError: 数据长度与整帧字节数不符。
+            ValueError: The data length does not match the full-frame byte count.
         """
         need = self.canvas_w * self.canvas_h * self._BPP_X8[self.pixfmt] // 8
         if len(data) != need:
@@ -394,13 +401,14 @@ class SPI2HDMI:
 
     def show_image(self, img):
         """
-        直接显示 maix.image.Image 对象。
+        Directly display a maix.image.Image object.
 
         Args:
-            img (maix.image.Image): 图像对象，尺寸须与画布一致。
+            img (maix.image.Image): Image object; its size must match the canvas.
 
         Raises:
-            ValueError: 图像尺寸与画布不符，或字节布局与当前像素格式不匹配。
+            ValueError: The image size does not match the canvas, or the byte
+                layout does not match the current pixel format.
         """
         if (img.width(), img.height()) != (self.canvas_w, self.canvas_h):
             raise ValueError(f"image size {img.width()}x{img.height()} != canvas")
@@ -413,30 +421,35 @@ class SPI2HDMI:
 
     def fill(self, color: int, x0=0, y0=0, x1=None, y1=None):
         """
-        用当前像素格式的颜色填充窗口，越界坐标收敛到画布内。
+        Fill a window with a color in the current pixel format; out-of-range
+        coordinates are clamped into the canvas.
 
         Args:
-            color (int): 颜色值，语义随 pixfmt 而定：RGB565/RGB332 为颜色值，
-                PAL16 为调色板索引，GRAY4/GRAY2 为灰度值，MONO1 为黑白值。
-            x0 (int): 填充区域左上角 X 坐标，默认 0。
-            y0 (int): 填充区域左上角 Y 坐标，默认 0。
-            x1 (int): 填充区域右下角 X 坐标（含边界），默认画布宽度 - 1。
-            y1 (int): 填充区域右下角 Y 坐标（含边界），默认画布高度 - 1。
+            color (int): Color value; its meaning depends on pixfmt: an RGB color
+                value for RGB565/RGB332, a palette index for PAL16, a grayscale
+                value for GRAY4/GRAY2, and a monochrome value for MONO1.
+            x0 (int): Top-left X coordinate of the fill area, default 0.
+            y0 (int): Top-left Y coordinate of the fill area, default 0.
+            x1 (int): Bottom-right X coordinate of the fill area (inclusive),
+                default canvas width - 1.
+            y1 (int): Bottom-right Y coordinate of the fill area (inclusive),
+                default canvas height - 1.
 
         Raises:
-            RuntimeError: 尚未配置像素格式（未调用 ``configure()`` / ``set_format()``）。
+            RuntimeError: The pixel format has not been configured yet (neither
+                ``configure()`` nor ``set_format()`` has been called).
         """
         bits = self._BPP_X8.get(self.pixfmt)
         if bits is None:
-            raise RuntimeError("fill() 需要先 configure() 设置像素格式")
+            raise RuntimeError("fill() requires configure() to set the pixel format first")
         if x1 is None:
             x1 = self.canvas_w - 1
         if y1 is None:
             y1 = self.canvas_h - 1
-        # 完全越界 -> 无操作，避免 CASET/PASET 写出画布范围
+        # Fully out of range -> no-op, avoid CASET/PASET writing outside the canvas
         if x1 < 0 or y1 < 0 or x0 >= self.canvas_w or y0 >= self.canvas_h:
             return
-        # 收敛到画布内
+        # Clamp into the canvas
         x0 = max(0, min(x0, self.canvas_w - 1))
         y0 = max(0, min(y0, self.canvas_h - 1))
         x1 = max(0, min(x1, self.canvas_w - 1))
@@ -448,7 +461,8 @@ class SPI2HDMI:
 
         n = w * h
         color &= (1 << bits) - 1
-        # 构造可重复的「整字节」模板 unit，及一个 unit 覆盖的像素数 ppu
+        # Build a repeatable whole-byte template "unit", and the number of pixels
+        # covered by one unit (ppu)
         if bits >= 8:
             ppu = 1
             unit = (bytes([color >> 8, color & 0xFF]) if bits == 16
@@ -456,7 +470,7 @@ class SPI2HDMI:
         else:
             ppu = 8 // bits
             b = 0
-            for i in range(ppu):                 # 高位像素在前
+            for i in range(ppu):                 # high-order pixel first
                 b |= color << (8 - bits - i * bits)
             unit = bytes([b])
 
@@ -473,7 +487,7 @@ class SPI2HDMI:
             self.write_pixel_chunk(chunk[: k * len(unit)], first=first)
             first = False
             done += k
-        if tail_pixels:                            # 末字节只保留高位像素，低位补 0
+        if tail_pixels:                            # last byte keeps only the high-order pixels, low bits padded with 0
             b = 0
             for i in range(tail_pixels):
                 b |= color << (8 - bits - i * bits)
