@@ -102,14 +102,47 @@ def fit_canvas(lcd, vw: int, vh: int):
 _rgb_scratch = {}
 
 
+# CGA 16-color palette (the SPI2HDMI default palette for FMT_PAL16; a SWRESET
+# restores it, see sipeed/SPI2HDMI_demo common/spi2hdmi.h).  Values are the
+# standard RGBI 16 colors as RGB888.
+_CGA16 = (
+    (0, 0, 0), (0, 0, 170), (0, 170, 0), (0, 170, 170),
+    (170, 0, 0), (170, 0, 170), (170, 85, 0), (170, 170, 170),
+    (85, 85, 85), (85, 85, 255), (85, 255, 85), (85, 255, 255),
+    (255, 85, 85), (255, 85, 255), (255, 255, 85), (255, 255, 255),
+)
+
+
+def _build_pal16_lut():
+    """Build a 16x16x16 nearest-neighbor lookup table RGB(4:4:4) -> CGA index."""
+    lut = np.empty((16, 16, 16), np.uint8)
+    for r4 in range(16):
+        r = r4 * 17
+        for g4 in range(16):
+            g = g4 * 17
+            for b4 in range(16):
+                b = b4 * 17
+                best = 0
+                best_d = 1 << 30
+                for i, (R, G, B) in enumerate(_CGA16):
+                    d = (r - R) ** 2 + (g - G) ** 2 + (b - B) ** 2
+                    if d < best_d:
+                        best_d = d
+                        best = i
+                lut[r4, g4, b4] = best
+    return lut
+
+
+_PAL16_LUT = _build_pal16_lut()
+
+
 def _convert_into(dst, yuv: bytes, sw: int, sh: int, dw: int, dh: int, fmt: int):
     """Convert one YUV420SP frame to the target pixel format and write it
     directly into the preallocated dst (bytearray).
 
-    Supported formats: RGB565 (high byte first), RGB332, GRAY4 and MONO1
-    (1-bit monochrome, 8 pixels per byte, MSB first).  MONO1 is a threshold
-    binarization of the luma plane, suitable for black-and-white video such as
-    Bad Apple.
+    Supported formats: RGB565 (high byte first), RGB332, PAL16 (CGA palette),
+    GRAY4, GRAY2 and MONO1.  Sub-byte formats are packed MSB-first: MONO1 puts
+    8 pixels in one byte, GRAY2 puts 4, GRAY4 and PAL16 put 2.
     """
     if fmt == SPI2HDMI.FMT_MONO1:
         y = np.frombuffer(yuv, np.uint8, sw * sh).reshape(sh, sw)
@@ -129,6 +162,20 @@ def _convert_into(dst, yuv: bytes, sw: int, sh: int, dw: int, dh: int, fmt: int)
         out[:] = g[0::2] << 4            # high nibble = even-indexed pixels
         out[:n // 2] |= g[1::2]          # low nibble = odd-indexed pixels; the
                                          # low nibble of the last byte is padded 0
+        np.frombuffer(dst, np.uint8)[:out.size] = out
+        return
+
+    if fmt == SPI2HDMI.FMT_GRAY2:
+        y = np.frombuffer(yuv, np.uint8, sw * sh).reshape(sh, sw)
+        g = (y if (sw, sh) == (dw, dh) else _resize_nearest(y, dw, dh)).ravel() >> 6
+        g = g.astype(np.uint8)
+        n = g.size
+        out = np.empty((n + 3) // 4, np.uint8)
+        out[:] = 0
+        out[:] = g[0::4] << 6
+        g1 = g[1::4]; out[:len(g1)] |= g1 << 4
+        g2 = g[2::4]; out[:len(g2)] |= g2 << 2
+        g3 = g[3::4]; out[:len(g3)] |= g3
         np.frombuffer(dst, np.uint8)[:out.size] = out
         return
 
@@ -186,6 +233,20 @@ def _convert_into(dst, yuv: bytes, sw: int, sh: int, dw: int, dh: int, fmt: int)
         r = _resize_nearest(r, dw, dh)
         g = _resize_nearest(g, dw, dh)
         b = _resize_nearest(b, dw, dh)
+
+    if fmt == SPI2HDMI.FMT_PAL16:
+        # Merge the three 4-bit channels into one 12-bit key and use a flat
+        # lookup (np.take) instead of 3-D fancy indexing -- much faster.
+        key = ((r >> 4).astype(np.uint16) << 8) | \
+              ((g >> 4).astype(np.uint16) << 4) | (b >> 4)
+        idx = _PAL16_LUT.ravel()[key]
+        flat = idx.ravel()
+        n = flat.size
+        out = np.empty((n + 1) // 2, np.uint8)
+        out[:] = flat[0::2] << 4
+        out[:n // 2] |= flat[1::2]
+        np.frombuffer(dst, np.uint8)[:out.size] = out
+        return
 
     if fmt == SPI2HDMI.FMT_RGB332:
         np.copyto(vf, r, casting="unsafe")
