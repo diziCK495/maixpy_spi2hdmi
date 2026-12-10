@@ -61,6 +61,8 @@ class SPI2HDMI:
     AUDIO_BYTES_PER_SAMPLE = 2     # 16bit
     AUDIO_CHANNELS = 1             # mono
 
+    _AUDIO_BYTES_PER_MS = 96  # 48000 Hz × 2 B
+
     OUTPUT_RES = {MODE_640x480_60: (640, 480), MODE_1280x720_30: (1280, 720)}
     SCALE_MAX = {MODE_640x480_60: 4, MODE_1280x720_30: 3}
     BASE_SCALE = {MODE_640x480_60: 1, MODE_1280x720_30: 2}
@@ -108,11 +110,15 @@ class SPI2HDMI:
                             polarity=0, phase=0, bits=8,
                             hw_cs=-1, cs_active_low=True)
 
-        self.output_mode = None
-        self.scale = None
-        self.pixfmt = None
+        self.output_mode: int | None = None
+        self.scale: int | None = None
+        self.pixfmt: int | None = None
         self.canvas_w = 0
         self.canvas_h = 0
+
+        self._audio_clock_t0: int | None = None
+        self._audio_sched_bytes = 0
+        self._audio_lead_ms = 4
 
     def deinit(self):
         """
@@ -178,7 +184,25 @@ class SPI2HDMI:
         self._cmd(cmd)
         if params:
             self._data(params)
+    def _require_pixfmt(self) -> int:
+        """
+        Return the configured pixel format, raising if it is not set yet.
 
+        Call this at the top of any method that interprets pixel data, so a
+        missing ``configure()``/``set_format()`` fails fast with an actionable
+        message instead of a cryptic ``KeyError: None`` from the format tables.
+
+        Returns:
+            int: Current pixel format, one of the ``FMT_*`` constants.
+
+        Raises:
+            RuntimeError: If the pixel format has not been configured yet
+                (neither ``configure()`` nor ``set_format()`` has been called).
+        """
+        fmt = self.pixfmt
+        if fmt is None:
+            raise RuntimeError("pixel format not configured; call configure() or set_format() first")
+        return fmt
     # ------------------------------------------------ Control commands
     def reset(self):
         """Software reset."""
@@ -231,12 +255,13 @@ class SPI2HDMI:
             RuntimeError: ``set_output_mode()`` has not been called yet.
             ValueError: The scale parameter exceeds the allowed range of the current output mode.
         """
-        if self.output_mode is None:
+        mode = self.output_mode
+        if mode is None:
             raise RuntimeError("call set_output_mode() first")
-        if not 0 <= scale <= self.SCALE_MAX[self.output_mode]:
-            raise ValueError(f"scale {scale} out of range for mode {self.output_mode}")
-        ow, oh = self.OUTPUT_RES[self.output_mode]
-        factor = self.BASE_SCALE[self.output_mode] << scale
+        if not 0 <= scale <= self.SCALE_MAX[mode]:
+            raise ValueError(f"scale {scale} out of range for mode {mode}")
+        ow, oh = self.OUTPUT_RES[mode]
+        factor = self.BASE_SCALE[mode] << scale
         cw, ch = ow // factor, oh // factor
         self._cmd_with_params(self._SCALE, bytes([scale]))
         self.scale = scale
@@ -285,6 +310,10 @@ class SPI2HDMI:
         if len(pcm16le) > self.chunk_size:
             raise ValueError("pcm chunk exceeds spi transaction limit")
         self._cmd_with_params(self._AUDIO, pcm16le)
+        if self._audio_clock_t0 is None:
+            self._audio_clock_t0 = time.ticks_ms()
+        self._audio_sched_bytes += len(pcm16le)
+
 
     def write_pixel_chunk(self, data, first: bool = False):
         """
@@ -303,7 +332,7 @@ class SPI2HDMI:
         self._cmd(self._RAMWR if first else self._RAMWRC)
         self._data(bytes(data))
     # ------------------------------------------------ HDMI audio
-    def stream_audio(self, data, between=None):
+    def stream_audio(self, data, between=None, reset_clock=True):
         """
         Output an audio stream over HDMI, writing it chunk-by-chunk according to chunk_size.
 
@@ -311,6 +340,9 @@ class SPI2HDMI:
             data (bytes-like): 16-bit little-endian mono PCM data (48kHz).
             between (callable, optional): Callback invoked between chunk writes.
         """
+        if reset_clock:
+            self._audio_clock_t0 = None
+            self._audio_sched_bytes = 0
         total = len(data)
         off = 0
         while off < total:
@@ -319,6 +351,20 @@ class SPI2HDMI:
             off = end
             if between is not None:
                 between()
+
+    def audio_pace(self):
+        """
+        Fill the remaining gap of the current audio chunk's playback budget
+        with sleep, so chunk writes stay paced to the 48kHz consume rate. ...
+        """
+        t0 = self._audio_clock_t0
+        if t0 is None:
+            return
+        due = (t0 + self._audio_sched_bytes // self._AUDIO_BYTES_PER_MS
+               - self._audio_lead_ms)
+        remaining = due - time.ticks_ms()
+        if remaining > 0:
+            time.sleep_ms(remaining)
 
     def write_audio(self, pcm16le: bytes):
         """
@@ -393,7 +439,8 @@ class SPI2HDMI:
         Raises:
             ValueError: The data length does not match the full-frame byte count.
         """
-        need = self.canvas_w * self.canvas_h * self._BPP_X8[self.pixfmt] // 8
+        fmt = self._require_pixfmt()
+        need = (self.canvas_w * self.canvas_h * self._BPP_X8[fmt] + 7) // 8
         if len(data) != need:
             raise ValueError(f"frame size mismatch: got {len(data)}, expect {need}")
         self.set_frame_window(0, 0, self.canvas_w - 1, self.canvas_h - 1)
@@ -410,10 +457,11 @@ class SPI2HDMI:
             ValueError: The image size does not match the canvas, or the byte
                 layout does not match the current pixel format.
         """
+        fmt = self._require_pixfmt()
         if (img.width(), img.height()) != (self.canvas_w, self.canvas_h):
             raise ValueError(f"image size {img.width()}x{img.height()} != canvas")
         data = img.to_bytes()
-        expect = self.canvas_w * self.canvas_h * self._BPP_X8[self.pixfmt] // 8
+        expect = (self.canvas_w * self.canvas_h * self._BPP_X8[fmt] + 7) // 8
         if len(data) != expect:
             raise ValueError(f"layout mismatch: {len(data)}B, expect {expect}B; "
                              f"convert before show")
@@ -439,9 +487,8 @@ class SPI2HDMI:
             RuntimeError: The pixel format has not been configured yet (neither
                 ``configure()`` nor ``set_format()`` has been called).
         """
-        bits = self._BPP_X8.get(self.pixfmt)
-        if bits is None:
-            raise RuntimeError("fill() requires configure() to set the pixel format first")
+        fmt = self._require_pixfmt()
+        bits = self._BPP_X8[fmt]
         if x1 is None:
             x1 = self.canvas_w - 1
         if y1 is None:
@@ -454,6 +501,14 @@ class SPI2HDMI:
         y0 = max(0, min(y0, self.canvas_h - 1))
         x1 = max(0, min(x1, self.canvas_w - 1))
         y1 = max(0, min(y1, self.canvas_h - 1))
+
+        if bits < 8:
+            ppu = 8 // bits
+            x0 = x0 // ppu * ppu
+            w = x1 - x0 + 1
+            x1 = min(x0 + (w + ppu - 1) // ppu * ppu - 1,
+                     self.canvas_w - 1)
+    
         w = x1 - x0 + 1
         h = y1 - y0 + 1
         if w <= 0 or h <= 0:
