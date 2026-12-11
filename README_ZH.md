@@ -3,9 +3,7 @@
 暂存，后续持续完善。
 
 TODO：
-- 完善README
-- 完善API手册
-- MaixCAM Pro的测试
+- 例程与介绍
 
 ## 快速开始
 
@@ -30,6 +28,6 @@ demo内容为先播放`VIDEO_PATH`指定的视频，播放完毕后将摄像头�
 若您需要使用此驱动，建议在正式采用前先采取必要的测试或者完整的review。次仓库后续会编辑更加完备的API手册说明与测试。
 
 ## 相关链接：
-- [API 手册](doc_API.md)
+- [API 手册](doc/doc_API_ZH.md)
 - [Wiki（SPI2HDMI 模块）](https://wiki.sipeed.com/hardware/zh/modules/spi2hdmi/spi2hdmi.html)
 - [演示视频 BV12UCvzBEyx](https://www.bilibili.com/video/BV12UCvzBEyx)
