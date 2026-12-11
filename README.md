@@ -1,9 +1,9 @@
 # Sipeed SPI2HDMI board driver for MaixCAM2
 
+[中文README](README_ZH.md) 
 Staging; will be continuously improved.
 
 TODO:
-- Improve README
 - Improve API manual
 - Test on MaixCAM Pro
 
@@ -30,6 +30,6 @@ Parts of this demo were developed with agent assistance. [main.py](main.py) and 
 If you need to use this driver, it is recommended to run the necessary tests or a full review before adopting it in production. This repository will later add a more complete API manual and tests.
 
 ## Related Links:
-- [API Manual](doc_API.md)
+- [API Manual](doc/doc_API.md)
 - [Wiki (SPI2HDMI module)](https://wiki.sipeed.com/hardware/zh/modules/spi2hdmi/spi2hdmi.html)
 - [Demo video BV12UCvzBEyx](https://www.bilibili.com/video/BV12UCvzBEyx)
