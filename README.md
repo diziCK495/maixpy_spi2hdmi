@@ -1,11 +1,11 @@
 # Sipeed SPI2HDMI board driver for MaixCAM2
 
 [中文README](README_ZH.md) 
+
 Staging; will be continuously improved.
 
 TODO:
-- Improve API manual
-- Test on MaixCAM Pro
+- Example Descriptions
 
 ## Quick Start
 

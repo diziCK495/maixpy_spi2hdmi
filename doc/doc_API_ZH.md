@@ -64,6 +64,8 @@ SPI2HDMI 是适用于 MaixCAM2（MaixPy v4）的 Sipeed SPI2HDMI 小板驱动，
 
 初始化 SPI2HDMI 驱动：配置引脚复用并打开 SPI 总线
 
+对于MaixCAM2，可通过SPI2HDMI(freq=26_000_000)实例化，此时引脚为MaixCAM2前面板丝印对应的引脚
+
 #### 参数
 
 * `spi_id`：SPI 总线编号
