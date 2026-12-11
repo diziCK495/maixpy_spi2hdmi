@@ -6,6 +6,8 @@ with ILI9341 (CASET/PASET/RAMWR/COLMOD/MADCTL...) and adds these extended
 instructions: 0x88 scale factor, 0x8B output mode, 0x89 grayscale base color,
 0x8A palette and 0x8E HDMI audio.
 
+- Power and signal level: 5V (about 0.1A); signal level 3.3V.
+- Host interface: SPI mode 0, MSB first, up to 80MHz; QSPI up to 40MHz.
 - Audio interface (0x8E): PCM is fixed at 48kHz / 16bit / mono / low byte first
   (little-endian). In SPI mode each audio packet = command byte 0x8E + one chunk
   of PCM payload.
@@ -15,7 +17,9 @@ instructions: 0x88 scale factor, 0x8B output mode, 0x89 grayscale base color,
   - Module IO0 -> B18 (SPI2_MOSI)
   - Module IO1 -> B19 (reused as GPIOB19, software D/C)
   - Module 5V/GND -> 5V / GND
-  - IO2/IO3/RST/TE floating (IO3 floating at reset release => SPI mode)
+  - IO2/IO3/RST/TE floating (IO3 floating at reset release => SPI mode; SPI mode
+    only needs six wires: 5V/GND/SCK/CS/IO0/IO1)
+- Module datasheet: https://wiki.sipeed.com/hardware/en/modules/spi2hdmi/spi2hdmi.html
 
 ## Constants
 
@@ -29,18 +33,34 @@ The following constants are defined on the `SPI2HDMI` class and are accessed as
 
 ### Color depth (0x3A command parameter)
 
-* `SPI2HDMI.FMT_RGB565`: 2 bytes/pixel, high byte first
-* `SPI2HDMI.FMT_RGB332`: 1 byte/pixel
+* `SPI2HDMI.FMT_RGB565`: 2 bytes/pixel, high byte first (default)
+* `SPI2HDMI.FMT_RGB332`: 1 byte/pixel, 256 colors
 * `SPI2HDMI.FMT_PAL16`: half byte/pixel, 16-color palette
-* `SPI2HDMI.FMT_GRAY4`: half byte/pixel, 4-bit grayscale
-* `SPI2HDMI.FMT_GRAY2`: 1/4 byte/pixel, 2-bit grayscale
-* `SPI2HDMI.FMT_MONO1`: 1/8 byte/pixel, monochrome
+* `SPI2HDMI.FMT_GRAY4`: half byte/pixel, 4-bit grayscale, tintable
+* `SPI2HDMI.FMT_GRAY2`: 1/4 byte/pixel, 2-bit grayscale, tintable
+* `SPI2HDMI.FMT_MONO1`: 1/8 byte/pixel, black & white, tintable
+
+> Grayscale and monochrome formats can use 0x89 to set a base color (white by default).
+> For sub-byte formats (PAL16/GRAY4/GRAY2/MONO1), the window's start column and width
+> must be aligned to a whole byte (e.g. a multiple of 8 for MONO1).
 
 ### Audio specification
 
 * `SPI2HDMI.AUDIO_SAMPLE_RATE`: 48000 (sample rate)
 * `SPI2HDMI.AUDIO_BYTES_PER_SAMPLE`: 2 (16bit)
 * `SPI2HDMI.AUDIO_CHANNELS`: 1 (mono)
+
+## Resolution and zoom
+
+Canvas size = output resolution ÷ zoom factor. A smaller canvas means fewer bytes per frame.
+
+| Output mode   | Zoom (0x88 parameter)      | Canvas                                     |
+| ------------- | -------------------------- | ------------------------------------------ |
+| 640×480@60Hz  | 1× / 2× / 4× / 8× / 16× (0–4) | 640×480 / 320×240 / 160×120 / 80×60 / 40×30 |
+| 1280×720@30Hz | 2× / 4× / 8× / 16× (0–3)      | 640×360 / 320×180 / 160×90 / 80×45         |
+
+> Switching the output mode (0x8B) blanks the screen briefly; the framebuffer is kept.
+> Some PC monitors do not accept 720p30; TVs generally do.
 
 ## Constructor
 
@@ -92,8 +112,9 @@ Set the HDMI output mode
 
 ### SPI2HDMI.set_scale(scale)
 
-Set the scale factor and update the canvas size. Canvas = output resolution >> scale
-(in 720p mode the actual factor is 2^(scale+1))
+Set the scale factor and update the canvas size. Canvas = output resolution ÷ zoom factor:
+in 640×480 mode the factor is 2^scale (1×/2×/4×/8×/16×), in 1280×720 mode it is 2^(scale+1)
+(2×/4×/8×/16×); see the "Resolution and zoom" table
 
 #### Parameters
 

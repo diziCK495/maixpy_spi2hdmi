@@ -5,6 +5,8 @@ SPI2HDMI 是适用于 MaixCAM2（MaixPy v4）的 Sipeed SPI2HDMI 小板驱动，
 （CASET/PASET/RAMWR/COLMOD/MADCTL 等），并扩展了 0x88 缩放系数、
 0x8B 输出模式、0x89 灰度基色、0x8A 调色板、0x8E HDMI 音频等指令。
 
+- 供电与电平：5V（约 0.1A）；信号电平 3.3V。
+- 主机接口：SPI 模式 0、高位在前（MSB first），最高 80MHz；QSPI 最高 40MHz。
 - 音频接口（0x8E）：PCM 固定为 48kHz / 16bit / 单声道 / 低字节在前（小端），
   SPI 模式下每个音频包 = 命令字节 0x8E + 一段 PCM 数据。
 - 接线（MaixCAM2 SPI2）：
@@ -13,7 +15,8 @@ SPI2HDMI 是适用于 MaixCAM2（MaixPy v4）的 Sipeed SPI2HDMI 小板驱动，
   - 模块 IO0 -> B18（SPI2_MOSI）
   - 模块 IO1 -> B19（复用为 GPIOB19，软件 D/C）
   - 模块 5V/GND -> 5V / GND
-  - IO2/IO3/RST/TE 悬空（复位释放时 IO3 悬空 => SPI 模式）
+  - IO2/IO3/RST/TE 悬空（复位释放时 IO3 悬空 => SPI 模式；SPI 模式只需 5V/GND/SCK/CS/IO0/IO1 六根线）
+- 模块资料：https://wiki.sipeed.com/hardware/zh/modules/spi2hdmi/spi2hdmi.html
 
 ## 常量
 
@@ -26,18 +29,34 @@ SPI2HDMI 是适用于 MaixCAM2（MaixPy v4）的 Sipeed SPI2HDMI 小板驱动，
 
 ### 颜色深度（0x3A 命令参数）
 
-* `SPI2HDMI.FMT_RGB565`：每像素 2 字节，高字节在前
-* `SPI2HDMI.FMT_RGB332`：每像素 1 字节
+* `SPI2HDMI.FMT_RGB565`：每像素 2 字节，高字节在前（默认）
+* `SPI2HDMI.FMT_RGB332`：每像素 1 字节，256 色
 * `SPI2HDMI.FMT_PAL16`：每像素半字节，16 色调色板
-* `SPI2HDMI.FMT_GRAY4`：每像素半字节，4 位灰度
-* `SPI2HDMI.FMT_GRAY2`：每像素 1/4 字节，2 位灰度
-* `SPI2HDMI.FMT_MONO1`：每像素 1/8 字节，单色
+* `SPI2HDMI.FMT_GRAY4`：每像素半字节，4 位灰度，可着色
+* `SPI2HDMI.FMT_GRAY2`：每像素 1/4 字节，2 位灰度，可着色
+* `SPI2HDMI.FMT_MONO1`：每像素 1/8 字节，黑白，可着色
+
+> 灰度和黑白格式可用 0x89 指定基底颜色（默认白色）。不足一字节的格式
+> （PAL16/GRAY4/GRAY2/MONO1），窗口的起始列和宽度须对齐到整字节
+> （例如 MONO1 为 8 的倍数）。
 
 ### 音频规格
 
 * `SPI2HDMI.AUDIO_SAMPLE_RATE`：48000（采样率）
 * `SPI2HDMI.AUDIO_BYTES_PER_SAMPLE`：2（16bit）
 * `SPI2HDMI.AUDIO_CHANNELS`：1（单声道）
+
+## 分辨率与放大
+
+画布大小 = 输出分辨率 ÷ 放大倍数。画布越小，每帧需要发送的数据越少。
+
+| 输出模式        | 放大倍数（0x88 参数）        | 画布大小                                          |
+| --------------- | ---------------------------- | ------------------------------------------------- |
+| 640×480@60Hz    | 1× / 2× / 4× / 8× / 16×（0~4） | 640×480 / 320×240 / 160×120 / 80×60 / 40×30 |
+| 1280×720@30Hz   | 2× / 4× / 8× / 16×（0~3）       | 640×360 / 320×180 / 160×90 / 80×45         |
+
+> 切换输出模式（0x8B）时画面会短暂黑一下，显存内容保留。部分电脑显示器不支持
+> 720p30，电视一般支持。
 
 ## 构造函数
 
@@ -89,7 +108,9 @@ SPI2HDMI 是适用于 MaixCAM2（MaixPy v4）的 Sipeed SPI2HDMI 小板驱动，
 
 ### SPI2HDMI.set_scale(scale)
 
-设置缩放系数并更新画布尺寸，画布 = 输出分辨率右移 scale 位（720p 模式下实际系数为 2^(scale+1)）
+设置缩放系数并更新画布尺寸。画布 = 输出分辨率 ÷ 放大倍数：640×480 模式的放大倍数为
+2^scale（1×/2×/4×/8×/16×），1280×720 模式为 2^(scale+1)（2×/4×/8×/16×），
+具体见「分辨率与放大」表
 
 #### 参数
 
